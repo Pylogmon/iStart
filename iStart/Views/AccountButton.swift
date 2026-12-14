@@ -3,6 +3,14 @@ import Collaboration
 import SwiftUI
 
 struct AccountButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+
+    private let displayName: String = {
+        let fullName = NSFullUserName()
+        return fullName.isEmpty ? NSUserName() : fullName
+    }()
+
     var body: some View {
         Button {
             SystemSettingsOpener.openDefaultPage()
@@ -15,21 +23,26 @@ struct AccountButton: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             }
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background {
+                if isHovered {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(StartMenuSurface.hoverFill(colorScheme: colorScheme))
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle(pressedScale: 0.97))
+        .onHover { isHovered = $0 }
+        .animation(StartMenuAnimations.hover, value: isHovered)
         .help(Text("Open System Settings"))
-    }
-
-    private var displayName: String {
-        let fullName = NSFullUserName()
-        return fullName.isEmpty ? NSUserName() : fullName
     }
 }
 
 struct AccountAvatar: View {
     let size: CGFloat
-    @State private var image: NSImage?
+    @State private var image: NSImage? = AccountAvatarProvider.cachedImage
 
     var body: some View {
         Group {
@@ -47,14 +60,24 @@ struct AccountAvatar: View {
         .frame(width: size, height: size)
         .clipShape(Circle())
         .task {
+            guard image == nil else { return }
             image = await AccountAvatarProvider.currentUserImage(size: size)
         }
     }
 }
 
+@MainActor
 enum AccountAvatarProvider {
+    private(set) static var cachedImage: NSImage?
+    private static var hasAttemptedLoad = false
+
     static func currentUserImage(size: CGFloat) async -> NSImage? {
-        await Task.detached(priority: .utility) {
+        if hasAttemptedLoad {
+            return cachedImage
+        }
+        hasAttemptedLoad = true
+
+        let loaded: NSImage? = await Task.detached(priority: .utility) {
             let authority = CBIdentityAuthority.default()
             guard let identity = CBUserIdentity(posixUID: getuid(), authority: authority),
                   let image = identity.image else {
@@ -64,6 +87,9 @@ enum AccountAvatarProvider {
             image.size = NSSize(width: size, height: size)
             return image
         }.value
+
+        cachedImage = loaded
+        return loaded
     }
 }
 

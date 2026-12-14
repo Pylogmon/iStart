@@ -7,19 +7,27 @@ import Foundation
 final class StartMenuModel: ObservableObject {
     @Published var applications: [InstalledApplication] = [] {
         didSet {
-            applicationsByID = Dictionary(applications.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            applicationsByBundleID = Dictionary(
-                applications.compactMap { app in app.bundleIdentifier.map { ($0, app) } },
-                uniquingKeysWith: { first, _ in first }
-            )
-            cachedFilteredApplications = nil
+            rebuildApplicationIndexes()
+            invalidateSearchCache()
+            rebuildDerivedCollections()
         }
     }
-    @Published var pinnedApplicationIDs: [String]
-    @Published var recentApplicationIDs: [String]
+    @Published var pinnedApplicationIDs: [String] {
+        didSet {
+            pinnedApplicationIDSet = Set(pinnedApplicationIDs)
+            rebuildPinnedApplications()
+        }
+    }
+    @Published var recentApplicationIDs: [String] {
+        didSet {
+            rebuildRecentApplications()
+        }
+    }
     @Published var searchText = "" {
         didSet {
-            if searchText != oldValue { cachedFilteredApplications = nil }
+            if searchText != oldValue {
+                updateNormalizedSearchState()
+            }
         }
     }
     @Published var launchError: String?
@@ -62,16 +70,32 @@ final class StartMenuModel: ObservableObject {
     @Published var hotKeyRegistrationStatus: HotKeyRegistrationStatus = .unknown
     @Published private(set) var searchFocusToken = UUID()
     @Published private(set) var homeResetToken = UUID()
+    @Published private(set) var isReloadingApplications = false
+
+    /// Direct callback wired by StartMenuWindowController to dismiss the menu without NotificationCenter broadcast.
+    var onRequestHide: (() -> Void)?
 
     private var scanner: any ApplicationScanning
     private let defaults: UserDefaults
     private let loginItemManager: LoginItemManaging
-    @Published private(set) var isReloadingApplications = false
     private var needsApplicationReload = false
+    private var needsForcedReload = false
     private var lastApplicationReload: TimeInterval?
+
+    // O(1) lookup tables and cached derived collections to avoid per-frame allocations during SwiftUI body passes.
     private var applicationsByID: [String: InstalledApplication] = [:]
     private var applicationsByBundleID: [String: InstalledApplication] = [:]
+    private var pinnedApplicationIDSet: Set<String> = []
+    private var cachedPinnedApplications: [InstalledApplication] = []
+    private var cachedRecentApplications: [InstalledApplication] = []
+    private(set) var allAppCategories: [ApplicationCategory] = []
+
+    // Incremental search cache: typing additional characters narrows previous matches in O(k) while preserving original order ties.
+    private var normalizedSearchQuery = ""
+    private var cachedSearchQuery: String?
+    private var cachedSearchCandidates: [(originalIndex: Int, application: InstalledApplication)]?
     private var cachedFilteredApplications: [InstalledApplication]?
+
     private var applicationDirectoryAccess: [ApplicationDirectoryAccess]
 
     init(
@@ -91,63 +115,103 @@ final class StartMenuModel: ObservableObject {
         self.scanner = scanner
         self.defaults = defaults
         self.loginItemManager = loginItemManager
-        self.pinnedApplicationIDs = defaults[.pinnedApplicationIDs]
-        let recentApplicationLimit = Defaults.clampedRecentApplicationLimit(defaults[.recentApplicationLimit])
-        self.recentApplicationIDs = Array(defaults[.recentApplicationIDs].prefix(recentApplicationLimit))
+
+        let storedPinnedIDs = defaults[.pinnedApplicationIDs]
+        self.pinnedApplicationIDs = storedPinnedIDs
+        self.pinnedApplicationIDSet = Set(storedPinnedIDs)
+
+        let storedRecentLimit = defaults[.recentApplicationLimit]
+        let recentApplicationLimit = Defaults.clampedRecentApplicationLimit(storedRecentLimit)
+        let storedRecentIDs = defaults[.recentApplicationIDs]
+        let trimmedRecentIDs = Array(storedRecentIDs.prefix(recentApplicationLimit))
+        self.recentApplicationIDs = trimmedRecentIDs
+
         self.hotKey = Defaults.loadHotKey(from: defaults)
         self.showsRecommendedSection = defaults[.showsRecommendedSection]
         self.showSettingsAtLaunch = defaults[.showSettingsAtLaunch]
         self.restoresStartMenuState = defaults[.restoresStartMenuState]
         self.dockIconClickBehavior = defaults[.dockIconClickBehavior]
         self.defaultAllAppsDisplayMode = defaults[.defaultAllAppsDisplayMode]
-        let pinnedApplicationRowCount = Defaults.clampedPinnedApplicationRowCount(defaults[.pinnedApplicationRowCount])
+
+        let storedPinnedRows = defaults[.pinnedApplicationRowCount]
+        let pinnedApplicationRowCount = Defaults.clampedPinnedApplicationRowCount(storedPinnedRows)
         self.pinnedApplicationRowCount = pinnedApplicationRowCount
-        let recommendedApplicationRowCount = Defaults.clampedRecommendedApplicationRowCount(defaults[.recommendedApplicationRowCount])
+
+        let storedRecommendedRows = defaults[.recommendedApplicationRowCount]
+        let recommendedApplicationRowCount = Defaults.clampedRecommendedApplicationRowCount(storedRecommendedRows)
         self.recommendedApplicationRowCount = recommendedApplicationRowCount
+
         self.recentApplicationLimit = recentApplicationLimit
         self.loginItemStatus = loginItemManager.status
+
         let directories = Self.applicationSearchDirectoryURLs(from: applicationSearchDirectoryBookmarks)
         self.applicationDirectoryAccess = directories.map(ApplicationDirectoryAccess.init)
         self.applicationSearchDirectories = directories
-        defaults[.pinnedApplicationRowCount] = pinnedApplicationRowCount
-        defaults[.recommendedApplicationRowCount] = recommendedApplicationRowCount
-        defaults[.recentApplicationIDs] = recentApplicationIDs
+
+        // Only write back to UserDefaults when clamping actually altered stored values.
+        if storedPinnedRows != pinnedApplicationRowCount {
+            defaults[.pinnedApplicationRowCount] = pinnedApplicationRowCount
+        }
+        if storedRecommendedRows != recommendedApplicationRowCount {
+            defaults[.recommendedApplicationRowCount] = recommendedApplicationRowCount
+        }
+        if storedRecentIDs != trimmedRecentIDs {
+            defaults[.recentApplicationIDs] = trimmedRecentIDs
+        }
+    }
+
+    var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var filteredApplications: [InstalledApplication] {
-        if let cachedFilteredApplications { return cachedFilteredApplications }
-        let query = ApplicationSearchIndex.normalize(searchText)
+        let query = normalizedSearchQuery
         guard !query.isEmpty else { return applications }
 
-        let results = applications
-            .enumerated()
-            .compactMap { index, application -> (index: Int, application: InstalledApplication, score: Int)? in
-                guard let score = ApplicationSearchMatcher.score(application, normalizedQuery: query) else { return nil }
-                return (index, application, score)
-            }
-            .sorted { lhs, rhs in
-                if lhs.score != rhs.score {
-                    return lhs.score < rhs.score
-                }
+        if cachedSearchQuery == query, let cachedFilteredApplications {
+            return cachedFilteredApplications
+        }
 
-                return lhs.index < rhs.index
+        // Incremental narrowing: if the new query extends the previous query, only re-score prior matches.
+        let candidates: [(originalIndex: Int, application: InstalledApplication)]
+        if let previousQuery = cachedSearchQuery,
+           !previousQuery.isEmpty,
+           query.hasPrefix(previousQuery),
+           let previousCandidates = cachedSearchCandidates {
+            candidates = previousCandidates
+        } else {
+            candidates = applications.enumerated().map { ($0.offset, $0.element) }
+        }
+
+        var scored: [(originalIndex: Int, application: InstalledApplication, score: Int)] = []
+        scored.reserveCapacity(min(candidates.count, 32))
+
+        for candidate in candidates {
+            if let score = ApplicationSearchMatcher.score(candidate.application, normalizedQuery: query) {
+                scored.append((candidate.originalIndex, candidate.application, score))
             }
-            .map(\.application)
+        }
+
+        scored.sort { lhs, rhs in
+            if lhs.score != rhs.score {
+                return lhs.score < rhs.score
+            }
+            return lhs.originalIndex < rhs.originalIndex
+        }
+
+        let results = scored.map(\.application)
+        cachedSearchQuery = query
+        cachedSearchCandidates = scored.map { ($0.originalIndex, $0.application) }
         cachedFilteredApplications = results
         return results
     }
 
     var pinnedApplications: [InstalledApplication] {
-        let pinned = pinnedApplicationIDs.compactMap { applicationsByID[$0] }
-        if !pinned.isEmpty {
-            return pinned
-        }
-
-        return defaultPinnedApplications
+        cachedPinnedApplications
     }
 
     var recentApplications: [InstalledApplication] {
-        recentApplicationIDs.compactMap { applicationsByID[$0] }
+        cachedRecentApplications
     }
 
     var launchesAtLogin: Bool {
@@ -155,7 +219,10 @@ final class StartMenuModel: ObservableObject {
     }
 
     func refreshLoginItemStatus() {
-        loginItemStatus = loginItemManager.status
+        let currentStatus = loginItemManager.status
+        if loginItemStatus != currentStatus {
+            loginItemStatus = currentStatus
+        }
     }
 
     func setLaunchesAtLogin(_ launchesAtLogin: Bool) {
@@ -247,7 +314,10 @@ final class StartMenuModel: ObservableObject {
 
     func reloadApplicationsInBackground(force: Bool = true) {
         if isReloadingApplications {
-            needsApplicationReload = needsApplicationReload || force
+            if force {
+                needsApplicationReload = true
+                needsForcedReload = true
+            }
             return
         }
 
@@ -257,6 +327,10 @@ final class StartMenuModel: ObservableObject {
         }
         isReloadingApplications = true
 
+        if force {
+            ApplicationScanner.invalidateMetadataCache()
+        }
+
         let scanner = scanner
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let applications = scanner.scan()
@@ -265,10 +339,14 @@ final class StartMenuModel: ObservableObject {
                 guard let self else { return }
                 self.isReloadingApplications = false
                 if self.needsApplicationReload {
+                    let shouldForce = self.needsForcedReload
                     self.needsApplicationReload = false
-                    self.reloadApplicationsInBackground()
+                    self.needsForcedReload = false
+                    self.reloadApplicationsInBackground(force: shouldForce)
                 } else {
-                    if force { AppIconCache.shared.removeAllIcons() }
+                    if force {
+                        AppIconCache.shared.removeAllIcons()
+                    }
                     self.applyApplications(applications)
                 }
             }
@@ -278,6 +356,7 @@ final class StartMenuModel: ObservableObject {
     private func applyApplications(_ applications: [InstalledApplication]) {
         if self.applications != applications {
             self.applications = applications
+            prewarmVisibleIcons()
         }
         lastApplicationReload = ProcessInfo.processInfo.systemUptime
     }
@@ -288,7 +367,9 @@ final class StartMenuModel: ObservableObject {
 
     func prepareForPresentation() {
         if !restoresStartMenuState {
-            searchText = ""
+            if !searchText.isEmpty {
+                searchText = ""
+            }
             homeResetToken = UUID()
         }
 
@@ -310,13 +391,17 @@ final class StartMenuModel: ObservableObject {
 
                 self.launchError = nil
                 self.rememberLaunch(application)
-                NotificationCenter.default.post(name: .startMenuShouldHide, object: nil)
+                if let onRequestHide = self.onRequestHide {
+                    onRequestHide()
+                } else {
+                    NotificationCenter.default.post(name: .startMenuShouldHide, object: nil)
+                }
             }
         }
     }
 
     func isPinned(_ application: InstalledApplication) -> Bool {
-        pinnedApplicationIDs.contains(application.id)
+        pinnedApplicationIDSet.contains(application.id)
     }
 
     func togglePinned(_ application: InstalledApplication) {
@@ -350,6 +435,69 @@ final class StartMenuModel: ObservableObject {
 
         pinnedApplicationIDs = orderedIDs
         defaults[.pinnedApplicationIDs] = orderedIDs
+    }
+
+    // MARK: - Derived Index & Cache Maintenance
+
+    private func rebuildApplicationIndexes() {
+        applicationsByID = Dictionary(applications.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        applicationsByBundleID = Dictionary(
+            applications.compactMap { app in app.bundleIdentifier.map { ($0, app) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    private func rebuildDerivedCollections() {
+        rebuildPinnedApplications()
+        rebuildRecentApplications()
+        allAppCategories = ApplicationCategoryBuilder.buildCategories(from: applications)
+    }
+
+    private func rebuildPinnedApplications() {
+        let pinned = pinnedApplicationIDs.compactMap { applicationsByID[$0] }
+        cachedPinnedApplications = pinned.isEmpty ? defaultPinnedApplications : pinned
+    }
+
+    private func rebuildRecentApplications() {
+        cachedRecentApplications = recentApplicationIDs.compactMap { applicationsByID[$0] }
+    }
+
+    private func updateNormalizedSearchState() {
+        let normalized = ApplicationSearchIndex.normalize(searchText)
+        if normalized != normalizedSearchQuery {
+            normalizedSearchQuery = normalized
+            if normalized.isEmpty {
+                invalidateSearchCache()
+            } else {
+                // Keep cachedSearchQuery & cachedSearchCandidates intact so incremental narrowing can reuse them.
+                cachedFilteredApplications = nil
+            }
+        }
+    }
+
+    private func invalidateSearchCache() {
+        cachedSearchQuery = nil
+        cachedSearchCandidates = nil
+        cachedFilteredApplications = nil
+    }
+
+    private func prewarmVisibleIcons() {
+        var priorityPaths: [String] = []
+        priorityPaths.reserveCapacity(48)
+
+        for app in cachedPinnedApplications.prefix(18) {
+            priorityPaths.append(app.path)
+        }
+        for app in cachedRecentApplications.prefix(8) {
+            priorityPaths.append(app.path)
+        }
+        for category in allAppCategories.prefix(8) {
+            for app in category.applications.prefix(3) {
+                priorityPaths.append(app.path)
+            }
+        }
+
+        AppIconCache.shared.prewarm(paths: priorityPaths, size: 42)
     }
 
     private var defaultPinnedApplications: [InstalledApplication] {
@@ -398,75 +546,6 @@ final class StartMenuModel: ObservableObject {
     private static func applicationSearchDirectoryURLs(from bookmarks: [Data]) -> [URL] {
         bookmarks.compactMap { bookmarkData in
             ApplicationDirectoryBookmark.resolve(bookmarkData)?.url
-        }
-    }
-
-}
-
-private enum ApplicationSearchMatcher {
-    static func score(_ application: InstalledApplication, normalizedQuery: String) -> Int? {
-        var bestScore: Int?
-        for key in searchKeys(for: application) {
-            guard let score = key.score(for: normalizedQuery) else { continue }
-            bestScore = min(bestScore ?? score, score)
-        }
-
-        return bestScore
-    }
-
-    private static func searchKeys(for application: InstalledApplication) -> [ApplicationSearchKey] {
-        if !application.searchKeys.isEmpty {
-            return application.searchKeys
-        }
-
-        return ApplicationSearchIndex.keys(name: application.name, bundleIdentifier: application.bundleIdentifier)
-    }
-}
-
-private extension ApplicationSearchKey {
-    func score(for query: String) -> Int? {
-        if text == query {
-            return weight
-        }
-
-        if text.hasPrefix(query) {
-            return weight + 1
-        }
-
-        if text.wordInitialsMatch(query) {
-            return weight + 2
-        }
-
-        if let range = text.range(of: query) {
-            return weight + 10 + text.distance(from: text.startIndex, to: range.lowerBound)
-        }
-
-        if text.isSubsequenceMatch(for: query) {
-            return weight + 100
-        }
-
-        return nil
-    }
-}
-
-private extension String {
-    func isSubsequenceMatch(for query: String) -> Bool {
-        var currentIndex = startIndex
-
-        for character in query {
-            guard let matchIndex = self[currentIndex...].firstIndex(of: character) else {
-                return false
-            }
-
-            currentIndex = index(after: matchIndex)
-        }
-
-        return true
-    }
-
-    func wordInitialsMatch(_ query: String) -> Bool {
-        split(separator: " ").contains { word in
-            word.hasPrefix(query)
         }
     }
 }

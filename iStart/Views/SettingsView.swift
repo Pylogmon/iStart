@@ -1,44 +1,6 @@
 import Defaults
 import SwiftUI
 
-struct SettingsView: View {
-    @ObservedObject var model: StartMenuModel
-
-    var body: some View {
-        TabView {
-            GeneralSettingsPane(model: model)
-                .tabItem {
-                    Label("General", systemImage: "gearshape")
-                }
-            
-            StartMenuSettingsPane(model: model)
-                .tabItem {
-                    Label("Start Menu", systemImage: "square.grid.3x3.fill")
-                }
-
-            ShortcutSettingsPane(model: model, hotKeySelection: hotKeySelection)
-                .tabItem {
-                    Label("Shortcut", systemImage: "keyboard")
-                }
-
-            ApplicationSettingsPane(model: model)
-                .tabItem {
-                    Label("Applications", systemImage: "app.dashed")
-                }
-        }
-        .padding(.top, 8)
-    }
-
-    private var hotKeySelection: Binding<HotKey> {
-        Binding {
-            model.hotKey
-        } set: { hotKey in
-            model.hotKey = hotKey
-            (NSApp.delegate as? AppDelegate)?.registerCurrentHotKey()
-        }
-    }
-}
-
 struct GeneralSettingsPane: View {
     @ObservedObject var model: StartMenuModel
     @Default(.showsMenuBarExtra) private var showsMenuBarExtra
@@ -106,14 +68,6 @@ struct GeneralSettingsPane: View {
             model.launchesAtLogin
         } set: { launchesAtLogin in
             model.setLaunchesAtLogin(launchesAtLogin)
-        }
-    }
-
-    private var recentApplicationLimit: Binding<Int> {
-        Binding {
-            model.recentApplicationLimit
-        } set: { limit in
-            model.setRecentApplicationLimit(limit)
         }
     }
 }
@@ -361,9 +315,15 @@ struct ApplicationSettingsPane: View {
                         Text(String.localizedStringWithFormat(String(localized: "%lld apps indexed"), model.applications.count))
                             .foregroundStyle(.secondary)
 
+                        if model.isReloadingApplications {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+
                         Button("Rebuild Index") {
                             model.reloadApplicationsInBackground()
                         }
+                        .disabled(model.isReloadingApplications)
                     }
                 }
             }

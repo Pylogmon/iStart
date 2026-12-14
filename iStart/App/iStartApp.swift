@@ -5,7 +5,6 @@ import SwiftUI
 @main
 struct iStartApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var model = AppDependencies.startMenuModel
     @Default(.showsMenuBarExtra) private var showsMenuBarExtra
 
     var body: some Scene {
@@ -13,7 +12,7 @@ struct iStartApp: App {
             Button {
                 appDelegate.showStartMenu()
             } label: {
-                Label("Show Start Menu",systemImage: "square.grid.3x3.fill")
+                Label("Show Start Menu", systemImage: "square.grid.3x3.fill")
             }
 
             Button {
@@ -50,7 +49,6 @@ struct iStartApp: App {
                 }
             }
         }
-        .environmentObject(model)
     }
 
     private var menuBarExtraInsertion: Binding<Bool> {

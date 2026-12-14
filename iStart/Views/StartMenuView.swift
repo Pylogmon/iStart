@@ -4,118 +4,162 @@ import UniformTypeIdentifiers
 
 struct StartMenuView: View {
     @ObservedObject var model: StartMenuModel
+    var navigation: StartMenuNavigationController = StartMenuNavigationController()
     var onOpenSettings: () -> Void = {}
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     @State private var isPinnedExpanded = false
     @State private var isRecommendedExpanded = false
     @State private var allAppsDisplayMode: AllAppsDisplayMode
     @State private var selectedCategory: ApplicationCategory?
     @State private var draggedPinnedApplication: InstalledApplication?
     @State private var selectedSearchResultID: String?
-    @State private var allAppCategories: [ApplicationCategory]
+    @State private var contentWidth: CGFloat = StartMenuMetrics.width - 68
+    @State private var isSettingsButtonHovered = false
     @FocusState private var searchFocused: Bool
+    @Namespace private var searchSelectionNamespace
 
     private let pinnedColumnCount = 6
     private let recommendedColumnCount = 2
-    private let categoryFolderAnimation = Animation.spring(response: 0.22, dampingFraction: 0.82)
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 6)
+    private let pinnedColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 6)
+    private let recommendedColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 2)
+    private let categoryColumns = [GridItem(.adaptive(minimum: ApplicationCategoryLayout.cardSize), spacing: 10)]
+
+    init(
+        model: StartMenuModel,
+        navigation: StartMenuNavigationController = StartMenuNavigationController(),
+        onOpenSettings: @escaping () -> Void = {}
+    ) {
+        self.model = model
+        self.navigation = navigation
+        self.onOpenSettings = onOpenSettings
+        _allAppsDisplayMode = State(initialValue: model.defaultAllAppsDisplayMode)
+    }
+
     private var pinnedCollapsedLimit: Int {
         model.pinnedApplicationRowCount * pinnedColumnCount
     }
+
     private var recommendedCollapsedLimit: Int {
         model.recommendedApplicationRowCount * recommendedColumnCount
     }
 
-    init(model: StartMenuModel, onOpenSettings: @escaping () -> Void = {}) {
-        self.model = model
-        self.onOpenSettings = onOpenSettings
-        _allAppsDisplayMode = State(initialValue: model.defaultAllAppsDisplayMode)
-        _allAppCategories = State(initialValue: Self.categories(for: model.applications))
+    private var recommendedIconLeadingPadding: CGFloat {
+        let columnSpacing: CGFloat = 8
+        let columnWidth = max((contentWidth - columnSpacing * 5) / 6, 0)
+        return max((columnWidth - 42) / 2, 0)
     }
 
-    private var searchResults: [InstalledApplication] {
-        Array(model.filteredApplications.prefix(80))
-    }
-    private static func categories(for applications: [InstalledApplication]) -> [ApplicationCategory] {
-        Dictionary(grouping: applications) { application in
-            Self.normalizedCategoryIdentifier(for: application.categoryIdentifier)
-        }
-        .map { identifier, applications in
-            ApplicationCategory(
-                id: identifier,
-                title: Self.categoryTitle(for: identifier),
-                applications: applications.sorted {
-                    $0.name.localizedStandardCompare($1.name) == .orderedAscending
-                }
-            )
-        }
-        .sorted { lhs, rhs in
-            let titleComparison = lhs.title.localizedStandardCompare(rhs.title)
-            if titleComparison != .orderedSame {
-                return titleComparison == .orderedAscending
-            }
-
-            return lhs.id < rhs.id
-        }
-    }
     private var visiblePinnedApplications: [InstalledApplication] {
-        if isPinnedExpanded {
-            return model.pinnedApplications
+        let pinned = model.pinnedApplications
+        if isPinnedExpanded || pinned.count <= pinnedCollapsedLimit {
+            return pinned
         }
-
-        return Array(model.pinnedApplications.prefix(pinnedCollapsedLimit))
+        return Array(pinned.prefix(pinnedCollapsedLimit))
     }
+
     private var visibleRecentApplications: [InstalledApplication] {
-        if isRecommendedExpanded {
-            return model.recentApplications
+        let recent = model.recentApplications
+        if isRecommendedExpanded || recent.count <= recommendedCollapsedLimit {
+            return recent
         }
-
-        return Array(model.recentApplications.prefix(recommendedCollapsedLimit))
-    }
-    private var recommendedGridHeight: CGFloat {
-        let rowCount = max(1, (visibleRecentApplications.count + recommendedColumnCount - 1) / recommendedColumnCount)
-        return CGFloat(rowCount * 62 + max(0, rowCount - 1) * 10)
+        return Array(recent.prefix(recommendedCollapsedLimit))
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                searchField
-            }
-            .padding(.horizontal, 34)
-            .padding(.top, 28)
-            .padding(.bottom, 18)
+            searchField
+                .padding(.horizontal, 34)
+                .padding(.top, 28)
+                .padding(.bottom, 18)
 
-            Group {
-                if isSearching {
+            ZStack(alignment: .top) {
+                if model.isSearching {
                     searchResultsSection
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .opacity.combined(with: .offset(y: 6))
+                        )
                 } else {
                     homeSection
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .opacity.combined(with: .offset(y: -4))
+                        )
                 }
             }
+            .animation(
+                StartMenuAnimations.resolved(StartMenuAnimations.searchTransition, reduceMotion: reduceMotion),
+                value: model.isSearching
+            )
             .padding(.horizontal, 34)
-//            .padding(.bottom, 18)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear {
+                            let measured = max(proxy.size.width - 68, 0)
+                            if abs(measured - contentWidth) > 0.5 {
+                                contentWidth = measured
+                            }
+                        }
+                        .onChange(of: proxy.size.width) { _, newWidth in
+                            let measured = max(newWidth - 68, 0)
+                            if abs(measured - contentWidth) > 0.5 {
+                                contentWidth = measured
+                            }
+                        }
+                }
+            }
 
             footer
         }
+        .scaleEffect(
+            navigation.isPanelContentVisible || reduceMotion ? 1.0 : 0.985,
+            anchor: .bottom
+        )
+        .animation(
+            StartMenuAnimations.resolved(StartMenuAnimations.sectionSpring, reduceMotion: reduceMotion),
+            value: navigation.isPanelContentVisible
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.ultraThinMaterial)
         .overlay(alignment: .top) {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(.white.opacity(0.22), lineWidth: 1)
+                .stroke(
+                    colorScheme == .dark ? Color.white.opacity(0.20) : Color.white.opacity(0.45),
+                    lineWidth: 1
+                )
         }
         .overlay {
-            categoryFolderOverlay
+            CategoryFolderOverlay(
+                selectedCategory: selectedCategory,
+                isPinned: { model.isPinned($0) },
+                onLaunch: { launch($0) },
+                onTogglePinned: { model.togglePinned($0) },
+                onClose: { closeSelectedCategory() }
+            )
         }
         .onAppear {
             allAppsDisplayMode = model.defaultAllAppsDisplayMode
+            wireNavigationHandlers()
             model.focusSearch()
+        }
+        .onChange(of: navigation.isPanelContentVisible) { _, isVisible in
+            if !isVisible {
+                draggedPinnedApplication = nil
+            }
         }
         .onChange(of: model.homeResetToken) {
             isPinnedExpanded = false
             isRecommendedExpanded = false
             selectedCategory = nil
             selectedSearchResultID = nil
+            draggedPinnedApplication = nil
         }
         .onChange(of: model.searchFocusToken) {
             searchFocused = true
@@ -125,26 +169,74 @@ struct StartMenuView: View {
             selectFirstSearchResult()
         }
         .onChange(of: model.applications) {
-            allAppCategories = Self.categories(for: model.applications)
             if let categoryID = selectedCategory?.id {
-                selectedCategory = allAppCategories.first { $0.id == categoryID }
+                selectedCategory = model.allAppCategories.first { $0.id == categoryID }
             }
             validateSelectedSearchResult()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .startMenuMoveSelectionDown)) { _ in
-            moveSearchSelection(by: 1)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .startMenuMoveSelectionUp)) { _ in
-            moveSearchSelection(by: -1)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .startMenuOpenSelection)) { _ in
-            openSelectedSearchResult()
-        }
     }
+
+    // MARK: - Search Field
+
+    private var searchField: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(searchFocused ? Color.accentColor : Color.secondary)
+                .animation(
+                    StartMenuAnimations.resolved(StartMenuAnimations.hover, reduceMotion: reduceMotion),
+                    value: searchFocused
+                )
+
+            TextField(String(localized: "Search for apps"), text: $model.searchText)
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .font(.system(size: 15))
+                .onSubmit {
+                    openSelectedSearchResult()
+                }
+
+            if !model.searchText.isEmpty {
+                Button {
+                    withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.searchTransition, reduceMotion: reduceMotion)) {
+                        model.searchText = ""
+                    }
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.88))
+                .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+        .background(
+            StartMenuSurface.searchFieldFill(colorScheme: colorScheme),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(
+                    searchFocused
+                        ? Color.accentColor.opacity(0.75)
+                        : StartMenuSurface.hairlineBorder(colorScheme: colorScheme, emphasized: true),
+                    lineWidth: searchFocused ? 1.5 : 1
+                )
+        }
+        .animation(
+            StartMenuAnimations.resolved(StartMenuAnimations.hover, reduceMotion: reduceMotion),
+            value: searchFocused
+        )
+    }
+
+    // MARK: - Home Section
 
     private var homeSection: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
                 pinnedSection
 
                 if model.showsRecommendedSection {
@@ -154,54 +246,45 @@ struct StartMenuView: View {
                 allAppsSection
             }
             .padding(.vertical, 2)
+            .padding(.bottom, 12)
         }
         .scrollIndicators(.automatic)
     }
 
-    private var searchField: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.secondary)
-
-            TextField(String(localized: "Search for apps"), text: $model.searchText)
-                .textFieldStyle(.plain)
-                .focused($searchFocused)
-                .font(.system(size: 15))
-                .onSubmit {
-                    openSelectedSearchResult()
-                }
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 44)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.accentColor.opacity(searchFocused ? 0.7 : 0.18), lineWidth: searchFocused ? 1.5 : 1)
-        }
-    }
-
     private var pinnedSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionHeader(
+        let pinnedApps = model.pinnedApplications
+        let visibleApps = visiblePinnedApplications
+
+        return VStack(alignment: .leading, spacing: 14) {
+            SectionHeaderView(
                 title: String(localized: "Pinned"),
-                trailing: model.pinnedApplications.count > pinnedCollapsedLimit
+                trailing: pinnedApps.count > pinnedCollapsedLimit
                     ? String(localized: isPinnedExpanded ? "Collapse" : "Expand")
-                    : nil
+                    : nil,
+                isExpanded: isPinnedExpanded
             ) {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.sectionSpring, reduceMotion: reduceMotion)) {
                     isPinnedExpanded.toggle()
                 }
             }
 
-            LazyVGrid(columns: columns, spacing: 14) {
-                ForEach(visiblePinnedApplications) { application in
+            LazyVGrid(columns: pinnedColumns, spacing: 14) {
+                ForEach(visibleApps) { application in
+                    let isDragged = draggedPinnedApplication?.id == application.id
                     ApplicationTile(application: application, isPinned: model.isPinned(application)) {
                         launch(application)
                     } onTogglePinned: {
-                        model.togglePinned(application)
+                        withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.sectionSpring, reduceMotion: reduceMotion)) {
+                            model.togglePinned(application)
+                        }
                     }
-                    .opacity(draggedPinnedApplication?.id == application.id ? 0.45 : 1)
+                    .opacity(isDragged ? 0.35 : 1)
+                    .scaleEffect(isDragged && !reduceMotion ? 0.92 : 1)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.94))
+                    )
                     .onDrag {
                         draggedPinnedApplication = application
                         return NSItemProvider(object: application.id as NSString)
@@ -211,23 +294,36 @@ struct StartMenuView: View {
                         delegate: PinnedApplicationDropDelegate(
                             destination: application,
                             draggedApplication: $draggedPinnedApplication,
-                            model: model
+                            model: model,
+                            reduceMotion: reduceMotion
                         )
                     )
                 }
             }
+            .animation(
+                StartMenuAnimations.resolved(StartMenuAnimations.dragReorder, reduceMotion: reduceMotion),
+                value: model.pinnedApplicationIDs
+            )
+            .onDrop(
+                of: [.text],
+                delegate: PinnedDragCleanupDropDelegate(draggedApplication: $draggedPinnedApplication)
+            )
         }
     }
 
     private var recommendedSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionHeader(
+        let recentApps = model.recentApplications
+        let visibleApps = visibleRecentApplications
+
+        return VStack(alignment: .leading, spacing: 12) {
+            SectionHeaderView(
                 title: String(localized: "Recommended"),
-                trailing: model.recentApplications.count > recommendedCollapsedLimit
+                trailing: recentApps.count > recommendedCollapsedLimit
                     ? String(localized: isRecommendedExpanded ? "Collapse" : "Expand")
-                    : nil
+                    : nil,
+                isExpanded: isRecommendedExpanded
             ) {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.sectionSpring, reduceMotion: reduceMotion)) {
                     isRecommendedExpanded.toggle()
                 }
             }
@@ -239,83 +335,86 @@ struct StartMenuView: View {
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(
+                        StartMenuSurface.cardFill(colorScheme: colorScheme),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            if model.recentApplications.isEmpty {
+            if recentApps.isEmpty {
                 ContentUnavailableView(
                     String(localized: "No recent apps"),
                     systemImage: "clock",
                     description: Text("Launched apps will appear here.")
                 )
                 .frame(maxWidth: .infinity, minHeight: 118)
-                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(
+                    StartMenuSurface.cardFill(colorScheme: colorScheme),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
             } else {
-                GeometryReader { proxy in
-                    let columnSpacing: CGFloat = 8
-                    let columnWidth = max((proxy.size.width - columnSpacing * 5) / 6, 0)
-                    let groupWidth = columnWidth * 3 + columnSpacing * 2
-                    let iconLeadingPadding = max((columnWidth - 42) / 2, 0)
-
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.fixed(groupWidth), spacing: columnSpacing),
-                            GridItem(.fixed(groupWidth), spacing: 0)
-                        ],
-                        spacing: 10
-                    ) {
-                        ForEach(visibleRecentApplications) { application in
-                            recommendedApplicationRow(
-                                application: application,
-                                iconLeadingPadding: iconLeadingPadding
-                            )
+                LazyVGrid(columns: recommendedColumns, spacing: 10) {
+                    ForEach(visibleApps) { application in
+                        RecommendedApplicationRow(
+                            application: application,
+                            iconLeadingPadding: recommendedIconLeadingPadding
+                        ) {
+                            launch(application)
                         }
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .opacity.combined(with: .scale(scale: 0.96))
+                        )
                     }
                 }
-                .frame(height: recommendedGridHeight)
             }
         }
     }
 
-    private func recommendedApplicationRow(
-        application: InstalledApplication,
-        iconLeadingPadding: CGFloat
-    ) -> some View {
-        RecommendedApplicationRow(
-            application: application,
-            iconLeadingPadding: iconLeadingPadding
-        ) {
-            launch(application)
-        }
-    }
+    // MARK: - Search Results Section
 
     private var searchResultsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionHeader(title: String(localized: "Best match"), trailing: String.localizedStringWithFormat(String(localized: "%lld results"), model.filteredApplications.count))
+        let allMatches = model.filteredApplications
+        let visibleResults = Array(allMatches.prefix(80))
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(searchResults) { application in
-                            SearchResultRow(
-                                application: application,
-                                isPinned: model.isPinned(application),
-                                isSelected: selectedSearchResultID == application.id
-                            ) {
-                                launch(application)
-                            } onTogglePinned: {
-                                model.togglePinned(application)
+        return VStack(alignment: .leading, spacing: 12) {
+            SectionHeaderView(
+                title: String(localized: "Best match"),
+                trailing: String.localizedStringWithFormat(String(localized: "%lld results"), allMatches.count)
+            )
+
+            if visibleResults.isEmpty {
+                ContentUnavailableView.search(text: model.searchText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(visibleResults) { application in
+                                SearchResultRow(
+                                    application: application,
+                                    isPinned: model.isPinned(application),
+                                    isSelected: selectedSearchResultID == application.id,
+                                    selectionNamespace: searchSelectionNamespace
+                                ) {
+                                    launch(application)
+                                } onTogglePinned: {
+                                    model.togglePinned(application)
+                                }
+                                .id(application.id)
                             }
-                            .id(application.id)
                         }
+                        .padding(.vertical, 2)
+                        .padding(.bottom, 12)
                     }
-                    .padding(.vertical, 2)
-                }
-                .scrollIndicators(.automatic)
-                .onChange(of: selectedSearchResultID) {
-                    guard let selectedSearchResultID else { return }
-                    withAnimation(.easeInOut(duration: 0.12)) {
-                        proxy.scrollTo(selectedSearchResultID, anchor: .center)
+                    .scrollIndicators(.automatic)
+                    .onChange(of: selectedSearchResultID) { _, newSelection in
+                        guard let newSelection else { return }
+                        withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.selectionGlide, reduceMotion: reduceMotion)) {
+                            proxy.scrollTo(newSelection, anchor: .center)
+                        }
                     }
                 }
             }
@@ -323,129 +422,46 @@ struct StartMenuView: View {
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
+    // MARK: - All Apps Section
+
     private var allAppsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             allAppsHeader
 
-            switch allAppsDisplayMode {
-            case .categories:
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: ApplicationCategoryLayout.cardSize), spacing: 10)],
-                    spacing: 12
-                ) {
-                    ForEach(allAppCategories) { category in
-                        ApplicationCategoryCard(category: category) { application in
-                            launch(application)
-                        } onOpenCategory: {
-                            openSelectedCategory(category)
-                        }
-                    }
-                }
-            case .list:
-                LazyVStack(spacing: 6) {
-                    ForEach(model.applications) { application in
-                        SearchResultRow(application: application, isPinned: model.isPinned(application), isSelected: false) {
-                            launch(application)
-                        } onTogglePinned: {
-                            model.togglePinned(application)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var categoryFolderOverlay: some View {
-        ZStack {
-            if let selectedCategory {
-                Rectangle()
-                    .fill(Color.black.opacity(0.18))
-                    .contentShape(Rectangle())
-                    .transition(.opacity)
-                    .onTapGesture {
-                        closeSelectedCategory()
-                    }
-                    .zIndex(0)
-
-                categoryFolderPanel(for: selectedCategory)
-                    .transition(
-                        .asymmetric(
-                            insertion: .scale(scale: 0.82, anchor: .center).combined(with: .opacity),
-                            removal: .scale(scale: 0.96, anchor: .center).combined(with: .opacity)
-                        )
-                    )
-                    .zIndex(1)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .allowsHitTesting(selectedCategory != nil)
-    }
-
-    private func openSelectedCategory(_ category: ApplicationCategory) {
-        withAnimation(categoryFolderAnimation) {
-            selectedCategory = category
-        }
-    }
-
-    private func categoryFolderPanel(for category: ApplicationCategory) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(category.title)
-                    .font(.system(size: 18, weight: .semibold))
-                    .lineLimit(1)
-
-                Spacer()
-
-                Button {
-                    closeSelectedCategory()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .frame(width: 24, height: 24)
-                        .background(.thinMaterial, in: Circle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 14) {
-                    ForEach(category.applications) { application in
-                        Button {
-                            launch(application)
-                        } label: {
-                            VStack(spacing: 7) {
-                                AppIcon(path: application.path, size: 42)
-
-                                Text(verbatim: application.name)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.center)
-                                    .frame(height: 28, alignment: .top)
+            Group {
+                switch allAppsDisplayMode {
+                case .categories:
+                    LazyVGrid(columns: categoryColumns, spacing: 12) {
+                        ForEach(model.allAppCategories) { category in
+                            ApplicationCategoryCard(category: category) { application in
+                                launch(application)
+                            } onOpenCategory: {
+                                openSelectedCategory(category)
                             }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 82)
-                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .buttonStyle(.plain)
                     }
+                    .transition(.opacity)
+                case .list:
+                    LazyVStack(spacing: 6) {
+                        ForEach(model.applications) { application in
+                            SearchResultRow(
+                                application: application,
+                                isPinned: model.isPinned(application),
+                                isSelected: false
+                            ) {
+                                launch(application)
+                            } onTogglePinned: {
+                                model.togglePinned(application)
+                            }
+                        }
+                    }
+                    .transition(.opacity)
                 }
-                .padding(.vertical, 2)
             }
-            .frame(maxHeight: 330)
-        }
-        .padding(20)
-        .frame(maxWidth: 430)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(.white.opacity(0.18), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.22), radius: 32, y: 16)
-    }
-
-    private func closeSelectedCategory() {
-        withAnimation(categoryFolderAnimation) {
-            selectedCategory = nil
+            .animation(
+                StartMenuAnimations.resolved(StartMenuAnimations.modeSwitchSpring, reduceMotion: reduceMotion),
+                value: allAppsDisplayMode
+            )
         }
     }
 
@@ -463,7 +479,9 @@ struct StartMenuView: View {
             Menu {
                 ForEach(AllAppsDisplayMode.allCases) { mode in
                     Button {
-                        allAppsDisplayMode = mode
+                        withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.modeSwitchSpring, reduceMotion: reduceMotion)) {
+                            allAppsDisplayMode = mode
+                        }
                     } label: {
                         Label(mode.title, systemImage: allAppsDisplayMode == mode ? "checkmark" : mode.systemImage)
                     }
@@ -478,35 +496,166 @@ struct StartMenuView: View {
                 .font(.system(size: 12, weight: .medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(.thinMaterial, in: Capsule())
+                .background(StartMenuSurface.pillFill(colorScheme: colorScheme), in: Capsule())
             }
             .buttonStyle(.plain)
         }
     }
+
+    // MARK: - Footer
 
     private var footer: some View {
-        HStack {
-            AccountButton()
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(StartMenuSurface.hairlineBorder(colorScheme: colorScheme))
+                .frame(height: 1)
 
-            Spacer()
+            HStack {
+                AccountButton()
 
-            Button {
-                NotificationCenter.default.post(name: .startMenuShouldHide, object: nil)
-                DispatchQueue.main.async {
+                Spacer()
+
+                Button {
                     onOpenSettings()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(isSettingsButtonHovered ? .primary : .secondary)
+                        .frame(width: 30, height: 30)
+                        .background {
+                            if isSettingsButtonHovered {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(StartMenuSurface.hoverFill(colorScheme: colorScheme))
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-            } label: {
-                Image(systemName: "gearshape")
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.92))
+                .onHover { isSettingsButtonHovered = $0 }
+                .animation(
+                    StartMenuAnimations.resolved(StartMenuAnimations.hover, reduceMotion: reduceMotion),
+                    value: isSettingsButtonHovered
+                )
+                .help("Settings")
             }
-            .buttonStyle(.plain)
-            .help("Settings")
+            .padding(.horizontal, 28)
+            .frame(height: 60)
+            .background(StartMenuSurface.footerFill(colorScheme: colorScheme))
         }
-        .padding(.horizontal, 32)
-        .frame(height: 64)
-        .background(.regularMaterial)
     }
 
-    private func sectionHeader(title: String, trailing: String? = nil, action: (() -> Void)? = nil) -> some View {
+    // MARK: - Actions & Keyboard Navigation
+
+    private func wireNavigationHandlers() {
+        navigation.onMoveSelectionDown = {
+            moveSearchSelection(by: 1)
+        }
+        navigation.onMoveSelectionUp = {
+            moveSearchSelection(by: -1)
+        }
+        navigation.onOpenSelection = {
+            openSelectedSearchResult()
+        }
+        navigation.onHandleEscape = {
+            if selectedCategory != nil {
+                closeSelectedCategory()
+                return true
+            }
+            return false
+        }
+    }
+
+    private func openSelectedCategory(_ category: ApplicationCategory) {
+        withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.folderOverlaySpring, reduceMotion: reduceMotion)) {
+            selectedCategory = category
+        }
+    }
+
+    private func closeSelectedCategory() {
+        withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.folderOverlaySpring, reduceMotion: reduceMotion)) {
+            selectedCategory = nil
+        }
+    }
+
+    private func launch(_ application: InstalledApplication) {
+        model.launch(application)
+    }
+
+    private var currentSearchResults: ArraySlice<InstalledApplication> {
+        model.filteredApplications.prefix(80)
+    }
+
+    private func selectFirstSearchResult() {
+        guard model.isSearching else {
+            selectedSearchResultID = nil
+            return
+        }
+
+        if selectedCategory != nil {
+            selectedCategory = nil
+        }
+        selectedSearchResultID = currentSearchResults.first?.id
+    }
+
+    private func validateSelectedSearchResult() {
+        guard model.isSearching else {
+            selectedSearchResultID = nil
+            return
+        }
+
+        let results = currentSearchResults
+        if let selectedSearchResultID,
+           results.contains(where: { $0.id == selectedSearchResultID }) {
+            return
+        }
+
+        selectedSearchResultID = results.first?.id
+    }
+
+    private func moveSearchSelection(by offset: Int) {
+        guard model.isSearching else { return }
+        let results = currentSearchResults
+        guard !results.isEmpty else { return }
+
+        let targetID: String?
+        if let currentID = selectedSearchResultID,
+           let currentIndex = results.firstIndex(where: { $0.id == currentID }) {
+            let nextIndex = min(max(currentIndex + offset, results.startIndex), results.index(before: results.endIndex))
+            targetID = results[nextIndex].id
+        } else {
+            targetID = results.first?.id
+        }
+
+        withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.selectionGlide, reduceMotion: reduceMotion)) {
+            selectedSearchResultID = targetID
+        }
+    }
+
+    private func openSelectedSearchResult() {
+        guard model.isSearching else { return }
+        let results = currentSearchResults
+
+        guard let application = selectedSearchResultID.flatMap({ id in results.first { $0.id == id } }) ?? results.first else {
+            return
+        }
+
+        launch(application)
+    }
+}
+
+// MARK: - Section Header
+
+private struct SectionHeaderView: View {
+    let title: String
+    var trailing: String? = nil
+    var isExpanded: Bool? = nil
+    var action: (() -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
         HStack {
             Text(title)
                 .font(.system(size: 14, weight: .semibold))
@@ -515,308 +664,55 @@ struct StartMenuView: View {
 
             if let action, let trailing {
                 Button(action: action) {
-                    Text(trailing)
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.thinMaterial, in: Capsule())
+                    HStack(spacing: 4) {
+                        Text(trailing)
+                        if let isExpanded {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        }
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        StartMenuSurface.pillFill(colorScheme: colorScheme, hovered: isHovered),
+                        in: Capsule()
+                    )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactilePressButtonStyle(pressedScale: 0.95))
+                .onHover { isHovered = $0 }
+                .animation(
+                    StartMenuAnimations.resolved(StartMenuAnimations.hover, reduceMotion: reduceMotion),
+                    value: isHovered
+                )
             } else if let trailing {
                 Text(trailing)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(.thinMaterial, in: Capsule())
+                    .background(
+                        StartMenuSurface.pillFill(colorScheme: colorScheme),
+                        in: Capsule()
+                    )
             }
         }
     }
-
-    private func launch(_ application: InstalledApplication) {
-        model.launch(application)
-    }
-
-    private func selectFirstSearchResult() {
-        guard isSearching else {
-            selectedSearchResultID = nil
-            return
-        }
-
-        selectedCategory = nil
-        selectedSearchResultID = searchResults.first?.id
-    }
-
-    private func validateSelectedSearchResult() {
-        guard isSearching else {
-            selectedSearchResultID = nil
-            return
-        }
-
-        if let selectedSearchResultID,
-           searchResults.contains(where: { $0.id == selectedSearchResultID }) {
-            return
-        }
-
-        selectedSearchResultID = searchResults.first?.id
-    }
-
-    private func moveSearchSelection(by offset: Int) {
-        guard isSearching, !searchResults.isEmpty else { return }
-
-        guard let currentID = selectedSearchResultID,
-              let currentIndex = searchResults.firstIndex(where: { $0.id == currentID })
-        else {
-            selectedSearchResultID = searchResults.first?.id
-            return
-        }
-
-        let nextIndex = min(max(currentIndex + offset, 0), searchResults.count - 1)
-        selectedSearchResultID = searchResults[nextIndex].id
-    }
-
-    private func openSelectedSearchResult() {
-        guard isSearching else { return }
-
-        guard let application = selectedSearchResultID.flatMap(applicationForSearchResultID) ?? searchResults.first else {
-            return
-        }
-
-        launch(application)
-    }
-
-    private func applicationForSearchResultID(_ id: String) -> InstalledApplication? {
-        searchResults.first { $0.id == id }
-    }
-
-    private var isSearching: Bool {
-        !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private static func categoryTitle(for identifier: String) -> String {
-        switch identifier {
-        case "public.app-category.business":
-            return String(localized: "Business")
-        case "public.app-category.developer-tools":
-            return String(localized: "Developer Tools")
-        case "public.app-category.education":
-            return String(localized: "Education")
-        case "public.app-category.entertainment":
-            return String(localized: "Entertainment")
-        case "public.app-category.finance":
-            return String(localized: "Finance")
-        case "public.app-category.games":
-            return String(localized: "Games")
-        case "public.app-category.graphics-design":
-            return String(localized: "Graphics & Design")
-        case "public.app-category.healthcare-fitness":
-            return String(localized: "Health & Fitness")
-        case "public.app-category.lifestyle":
-            return String(localized: "Lifestyle")
-        case "public.app-category.medical":
-            return String(localized: "Medical")
-        case "public.app-category.music":
-            return String(localized: "Music")
-        case "public.app-category.news":
-            return String(localized: "News")
-        case "public.app-category.photography":
-            return String(localized: "Photography")
-        case "public.app-category.productivity":
-            return String(localized: "Productivity")
-        case "public.app-category.reference":
-            return String(localized: "Reference")
-        case "public.app-category.social-networking":
-            return String(localized: "Social Networking")
-        case "public.app-category.sports":
-            return String(localized: "Sports")
-        case "public.app-category.travel":
-            return String(localized: "Travel")
-        case "public.app-category.utilities":
-            return String(localized: "Utilities")
-        case "public.app-category.video":
-            return String(localized: "Video")
-        default:
-            return String(localized: "Other")
-        }
-    }
-
-    private static func normalizedCategoryIdentifier(for identifier: String?) -> String {
-        guard let identifier, knownCategoryIdentifiers.contains(identifier) else {
-            return ApplicationCategory.otherID
-        }
-
-        return identifier
-    }
-
-    private static let knownCategoryIdentifiers: Set<String> = [
-        "public.app-category.business",
-        "public.app-category.developer-tools",
-        "public.app-category.education",
-        "public.app-category.entertainment",
-        "public.app-category.finance",
-        "public.app-category.games",
-        "public.app-category.graphics-design",
-        "public.app-category.healthcare-fitness",
-        "public.app-category.lifestyle",
-        "public.app-category.medical",
-        "public.app-category.music",
-        "public.app-category.news",
-        "public.app-category.photography",
-        "public.app-category.productivity",
-        "public.app-category.reference",
-        "public.app-category.social-networking",
-        "public.app-category.sports",
-        "public.app-category.travel",
-        "public.app-category.utilities",
-        "public.app-category.video"
-    ]
 }
 
-private struct ApplicationCategory: Identifiable {
-    static let otherID = "istart.other"
-
-    let id: String
-    let title: String
-    let applications: [InstalledApplication]
-}
-
-private enum ApplicationCategoryLayout {
-    static let cardSize: CGFloat = 150
-}
-
-private struct ApplicationCategoryCard: View {
-    let category: ApplicationCategory
-    let onLaunch: (InstalledApplication) -> Void
-    let onOpenCategory: () -> Void
-
-    private var visibleDirectApplications: [InstalledApplication] {
-        if category.applications.count > 4 {
-            return Array(category.applications.prefix(3))
-        }
-
-        return Array(category.applications.prefix(4))
-    }
-
-    private var stackedApplications: [InstalledApplication] {
-        Array(category.applications.dropFirst(3).prefix(3))
-    }
-
-    var body: some View {
-        VStack(spacing: 7) {
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.fixed(42), spacing: 8), count: 2),
-                spacing: 8
-            ) {
-                ForEach(visibleDirectApplications) { application in
-                    Button {
-                        onLaunch(application)
-                    } label: {
-                        AppIcon(path: application.path, size: 42)
-                            .frame(width: 42, height: 42)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if category.applications.count > 4 {
-                    Button(action: onOpenCategory) {
-                        ApplicationIconStack(applications: stackedApplications)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .frame(width: 92, height: 92, alignment: .topLeading)
-            .frame(width: ApplicationCategoryLayout.cardSize, height: ApplicationCategoryLayout.cardSize, alignment: .center)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-            }
-
-            Text(category.title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-        }
-        .frame(width: ApplicationCategoryLayout.cardSize)
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-}
-
-private struct ApplicationIconStack: View {
-    let applications: [InstalledApplication]
-
-    private let offsets = [
-        CGSize(width: -8, height: 8),
-        CGSize(width: 2, height: 2),
-        CGSize(width: 9, height: -6),
-        CGSize(width: -2, height: -11)
-    ]
-
-    var body: some View {
-        ZStack {
-            ForEach(Array(applications.enumerated()), id: \.element.id) { index, application in
-                AppIcon(path: application.path, size: 21)
-                    .frame(width: 21, height: 21)
-                    .offset(index < offsets.count ? offsets[index] : .zero)
-            }
-        }
-        .frame(width: 42, height: 42)
-    }
-}
-
-private struct RecommendedApplicationRow: View {
-    let application: InstalledApplication
-    let iconLeadingPadding: CGFloat
-    let onLaunch: () -> Void
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: onLaunch) {
-            HStack(spacing: 10) {
-                AppIcon(path: application.path, size: 42)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: application.name)
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-
-                    Text("Recently opened")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-            }
-            .padding(.leading, iconLeadingPadding)
-            .padding(.trailing, 12)
-            .frame(height: 62)
-            .background {
-                if isHovered {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(.regularMaterial)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-                        }
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .animation(.easeInOut(duration: 0.12), value: isHovered)
-    }
-}
+// MARK: - Drag & Drop Delegates
 
 private struct PinnedApplicationDropDelegate: DropDelegate {
     let destination: InstalledApplication
     @Binding var draggedApplication: InstalledApplication?
     let model: StartMenuModel
+    let reduceMotion: Bool
 
     func dropEntered(info: DropInfo) {
         guard let draggedApplication, draggedApplication.id != destination.id else { return }
 
-        withAnimation(.easeInOut(duration: 0.12)) {
+        withAnimation(StartMenuAnimations.resolved(StartMenuAnimations.dragReorder, reduceMotion: reduceMotion)) {
             model.movePinnedApplication(draggedApplication, toPositionOf: destination)
         }
     }
@@ -828,5 +724,14 @@ private struct PinnedApplicationDropDelegate: DropDelegate {
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         DropProposal(operation: .move)
+    }
+}
+
+private struct PinnedDragCleanupDropDelegate: DropDelegate {
+    @Binding var draggedApplication: InstalledApplication?
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggedApplication = nil
+        return true
     }
 }

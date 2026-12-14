@@ -1,19 +1,14 @@
 import AppKit
-import Carbon.HIToolbox
 import Settings
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowController: StartMenuWindowController?
     private var settingsWindowController: SettingsWindowController?
-    private var hotKeyRef: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
+    private var hotKeyService: HotKeyService?
     private weak var model: StartMenuModel?
 
-    private static weak var sharedDelegate: AppDelegate?
-
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Self.sharedDelegate = self
         NSApp.setActivationPolicy(.regular)
 
         DispatchQueue.main.async { [weak self] in
@@ -24,14 +19,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.windowController = StartMenuWindowController(model: model) { [weak self] in
                 self?.showSettings()
             }
-            self.installHotKeyHandler()
+            self.hotKeyService = HotKeyService { [weak self] in
+                self?.toggleStartMenu()
+            }
             self.registerCurrentHotKey()
             self.presentSettingsWindowIfNeeded()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        tearDownHotKeyHandling()
+        hotKeyService?.tearDown()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -125,20 +122,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func registerCurrentHotKey() {
         guard let model else { return }
-        unregisterHotKey()
-
-        let signature = OSType(UInt32(UInt8(ascii: "i")) << 24 | UInt32(UInt8(ascii: "S")) << 16 | UInt32(UInt8(ascii: "t")) << 8 | UInt32(UInt8(ascii: "r")))
-        let hotKeyID = EventHotKeyID(signature: signature, id: 1)
-        let status = RegisterEventHotKey(
-            UInt32(model.hotKey.keyCode),
-            UInt32(model.hotKey.carbonModifiers),
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &hotKeyRef
-        )
-
-        model.hotKeyRegistrationStatus = status == noErr ? .registered : .failed(status)
+        if hotKeyService == nil {
+            hotKeyService = HotKeyService { [weak self] in
+                self?.toggleStartMenu()
+            }
+        }
+        model.hotKeyRegistrationStatus = hotKeyService?.register(model.hotKey) ?? .unknown
     }
 
     func updateHotKey(_ hotKey: HotKey) {
@@ -167,41 +156,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowController = controller
         return controller
     }
-    
+
     private func presentSettingsWindowIfNeeded() {
         if resolveModel().showSettingsAtLaunch {
-            self.showSettings()
+            showSettings()
         }
-    }
-
-    private func installHotKeyHandler() {
-        guard eventHandlerRef == nil else { return }
-
-        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let handler: EventHandlerUPP = { _, event, _ in
-            guard let event else { return noErr }
-
-            var hotKeyID = EventHotKeyID()
-            let status = GetEventParameter(
-                event,
-                EventParamName(kEventParamDirectObject),
-                EventParamType(typeEventHotKeyID),
-                nil,
-                MemoryLayout<EventHotKeyID>.size,
-                nil,
-                &hotKeyID
-            )
-
-            if status == noErr, hotKeyID.id == 1 {
-                DispatchQueue.main.async {
-                    AppDelegate.sharedDelegate?.toggleStartMenu()
-                }
-            }
-
-            return noErr
-        }
-
-        InstallEventHandler(GetApplicationEventTarget(), handler, 1, &eventType, nil, &eventHandlerRef)
     }
 
     private func settingsIcon(systemName: String) -> NSImage {
@@ -216,22 +175,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } set: { [weak self] hotKey in
             model.hotKey = hotKey
             self?.registerCurrentHotKey()
-        }
-    }
-
-    private func unregisterHotKey() {
-        if let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
-            self.hotKeyRef = nil
-        }
-    }
-
-    private func tearDownHotKeyHandling() {
-        unregisterHotKey()
-
-        if let eventHandlerRef {
-            RemoveEventHandler(eventHandlerRef)
-            self.eventHandlerRef = nil
         }
     }
 
